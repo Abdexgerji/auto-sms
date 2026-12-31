@@ -2,8 +2,12 @@ package com.example
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.telephony.SubscriptionInfo
 import android.telephony.SubscriptionManager
 import androidx.activity.ComponentActivity
@@ -11,19 +15,55 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.ui.theme.MyApplicationTheme
 
 class MainActivity : ComponentActivity() {
@@ -42,51 +82,93 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AutoSmsApp() {
     val context = LocalContext.current
-    val sharedPrefs = context.getSharedPreferences("auto_reply_prefs", Context.MODE_PRIVATE)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val sharedPrefs = remember {
+        context.getSharedPreferences(AutoReplyStore.PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
-    var isEnabled by remember { mutableStateOf(sharedPrefs.getBoolean("is_enabled", false)) }
+    var isEnabled by remember {
+        mutableStateOf(sharedPrefs.getBoolean(AutoReplyStore.KEY_IS_ENABLED, false))
+    }
     var smsMessage by remember {
-        mutableStateOf(sharedPrefs.getString("sms_message", "I missed your call. I'll call you back later.") ?: "")
+        mutableStateOf(
+            sharedPrefs.getString(AutoReplyStore.KEY_SMS_MESSAGE, AutoReplyStore.DEFAULT_MESSAGE)
+                ?: AutoReplyStore.DEFAULT_MESSAGE
+        )
     }
 
     var activeSubscriptions by remember { mutableStateOf<List<SubscriptionInfo>>(emptyList()) }
-    var selectedSubscriptionId by remember { mutableStateOf(sharedPrefs.getInt("sim_subscription_id", -1)) }
+    var selectedSubscriptionId by remember {
+        mutableIntStateOf(sharedPrefs.getInt(AutoReplyStore.KEY_SIM_SUB_ID, -1))
+    }
 
-    var blocklist by remember { mutableStateOf(sharedPrefs.getStringSet("blocklist", emptySet())?.toSet() ?: emptySet()) }
+    var blocklist by remember {
+        mutableStateOf(sharedPrefs.getStringSet(AutoReplyStore.KEY_BLOCKLIST, emptySet())?.toSet() ?: emptySet())
+    }
     var newBlockNumber by remember { mutableStateOf("") }
 
-    fun refreshSubscriptions() {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
-            val subscriptionManager = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+    var missingPermissions by remember { mutableStateOf(AutoReplyStore.missingCorePermissions(context)) }
+    var hasNotifications by remember { mutableStateOf(AutoReplyStore.hasNotificationPermission(context)) }
+    var activityLogs by remember { mutableStateOf(AutoReplyStore.readLogs(context)) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+
+    fun refreshState() {
+        missingPermissions = AutoReplyStore.missingCorePermissions(context)
+        hasNotifications = AutoReplyStore.hasNotificationPermission(context)
+        activityLogs = AutoReplyStore.readLogs(context)
+
+        if (ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_PHONE_STATE
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            val subscriptionManager =
+                context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
             try {
                 val subs = subscriptionManager?.activeSubscriptionInfoList ?: emptyList()
                 activeSubscriptions = subs
-                if (subs.isNotEmpty() && subs.none { it.subscriptionId == selectedSubscriptionId }) {
+                if (subs.isNotEmpty() && selectedSubscriptionId != -1 && subs.none { it.subscriptionId == selectedSubscriptionId }) {
                     selectedSubscriptionId = -1
+                    sharedPrefs.edit().putInt(AutoReplyStore.KEY_SIM_SUB_ID, -1).apply()
                 }
-            } catch (e: SecurityException) {
-                // Ignore
+            } catch (_: SecurityException) {
+                activeSubscriptions = emptyList()
             }
+        } else {
+            activeSubscriptions = emptyList()
         }
     }
 
-    LaunchedEffect(isEnabled) {
-        if (isEnabled) {
-            refreshSubscriptions()
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshState()
+            }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val allGranted = permissions.entries.all { it.value }
-        if (allGranted) {
+    ) {
+        refreshState()
+        val coreGranted = AutoReplyStore.hasCorePermissions(context)
+        if (coreGranted) {
             isEnabled = true
-            sharedPrefs.edit().putBoolean("is_enabled", true).apply()
-            refreshSubscriptions()
+            sharedPrefs.edit().putBoolean(AutoReplyStore.KEY_IS_ENABLED, true).apply()
+            statusBanner = if (!AutoReplyStore.hasNotificationPermission(context)) {
+                "Auto-reply is active, but notifications are disabled."
+            } else {
+                null
+            }
         } else {
             isEnabled = false
-            sharedPrefs.edit().putBoolean("is_enabled", false).apply()
+            sharedPrefs.edit().putBoolean(AutoReplyStore.KEY_IS_ENABLED, false).apply()
+            val names = AutoReplyStore.missingCorePermissions(context).joinToString(", ") {
+                permissionLabel(it)
+            }
+            statusBanner = "Missing required permission(s): $names"
         }
     }
 
@@ -108,12 +190,16 @@ fun AutoSmsApp() {
                 .padding(16.dp)
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(24.dp)
+            verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
-                    containerColor = if (isEnabled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                    containerColor = if (isEnabled && missingPermissions.isEmpty()) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
                 )
             ) {
                 Row(
@@ -129,31 +215,78 @@ fun AutoSmsApp() {
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = if (isEnabled) "Active: Listening for missed calls" else "Inactive: Auto-reply is disabled",
+                            text = when {
+                                isEnabled && missingPermissions.isEmpty() -> "Active: Listening for missed calls"
+                                isEnabled && missingPermissions.isNotEmpty() -> "Action needed: Required permissions missing"
+                                else -> "Inactive: Auto-reply is disabled"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Switch(
                         checked = isEnabled,
+                        modifier = Modifier.testTag("auto_reply_switch"),
                         onCheckedChange = { checked ->
                             if (checked) {
-                                val permissionsToRequest = mutableListOf(
-                                    Manifest.permission.READ_PHONE_STATE,
-                                    Manifest.permission.READ_CALL_LOG,
-                                    Manifest.permission.SEND_SMS
-                                )
-                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                                val permissionsToRequest = AutoReplyStore.corePermissions.toMutableList()
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                     permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
                                 }
                                 permissionLauncher.launch(permissionsToRequest.toTypedArray())
                             } else {
                                 isEnabled = false
-                                sharedPrefs.edit().putBoolean("is_enabled", false).apply()
+                                sharedPrefs.edit().putBoolean(AutoReplyStore.KEY_IS_ENABLED, false).apply()
+                                statusBanner = null
                             }
                         }
                     )
                 }
+            }
+
+            if (missingPermissions.isNotEmpty() || statusBanner != null) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val message = statusBanner ?: run {
+                            val names = missingPermissions.joinToString(", ") { permissionLabel(it) }
+                            "Missing required permission(s): $names"
+                        }
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        if (missingPermissions.isNotEmpty()) {
+                            Text(
+                                text = "Tip: If you installed this APK manually on Android 13+, open App Info → menu (⋮) → Allow restricted settings, then grant SMS and Call Log permissions.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Button(
+                                onClick = { openAppSettings(context) },
+                                modifier = Modifier.testTag("open_settings_button")
+                            ) {
+                                Text("Open App Settings")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isEnabled && !hasNotifications && missingPermissions.isEmpty()) {
+                Text(
+                    text = "Notifications are off — SMS replies will still send, but delivery alerts won't appear.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             if (isEnabled && activeSubscriptions.isNotEmpty()) {
@@ -183,6 +316,7 @@ fun AutoSmsApp() {
                         modifier = Modifier
                             .fillMaxWidth()
                             .menuAnchor()
+                            .testTag("sim_selector_field")
                     )
 
                     ExposedDropdownMenu(
@@ -193,7 +327,7 @@ fun AutoSmsApp() {
                             text = { Text("Default SIM") },
                             onClick = {
                                 selectedSubscriptionId = -1
-                                sharedPrefs.edit().putInt("sim_subscription_id", -1).apply()
+                                sharedPrefs.edit().putInt(AutoReplyStore.KEY_SIM_SUB_ID, -1).apply()
                                 expanded = false
                             }
                         )
@@ -206,7 +340,7 @@ fun AutoSmsApp() {
                                 },
                                 onClick = {
                                     selectedSubscriptionId = subInfo.subscriptionId
-                                    sharedPrefs.edit().putInt("sim_subscription_id", subInfo.subscriptionId).apply()
+                                    sharedPrefs.edit().putInt(AutoReplyStore.KEY_SIM_SUB_ID, subInfo.subscriptionId).apply()
                                     expanded = false
                                 }
                             )
@@ -219,17 +353,19 @@ fun AutoSmsApp() {
                 value = smsMessage,
                 onValueChange = {
                     smsMessage = it
-                    sharedPrefs.edit().putString("sms_message", it).apply()
+                    sharedPrefs.edit().putString(AutoReplyStore.KEY_SMS_MESSAGE, it).apply()
                 },
                 label = { Text("Reply Message") },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("reply_message_input"),
                 minLines = 3,
                 maxLines = 5,
                 textStyle = MaterialTheme.typography.bodyLarge
             )
 
             Text(
-                text = "Note: When active, this app will automatically send the above SMS message to any missed call. Standard SMS rates may apply depending on your carrier.",
+                text = "When active, this app replies once per 24 hours to each missed or declined call. Standard SMS rates apply.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -250,20 +386,23 @@ fun AutoSmsApp() {
                     value = newBlockNumber,
                     onValueChange = { newBlockNumber = it },
                     label = { Text("Phone Number") },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("blocklist_number_input"),
                     singleLine = true
                 )
                 Button(
+                    modifier = Modifier.testTag("add_block_button"),
                     onClick = {
                         if (newBlockNumber.isNotBlank()) {
                             val updatedList = blocklist + newBlockNumber.trim()
                             blocklist = updatedList
-                            sharedPrefs.edit().putStringSet("blocklist", updatedList).apply()
+                            sharedPrefs.edit().putStringSet(AutoReplyStore.KEY_BLOCKLIST, updatedList).apply()
                             newBlockNumber = ""
                         }
                     }
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = "Add")
+                    Icon(Icons.Default.Add, contentDescription = "Add number")
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Add")
                 }
@@ -288,14 +427,95 @@ fun AutoSmsApp() {
                                     style = MaterialTheme.typography.bodyLarge
                                 )
                                 IconButton(
+                                    modifier = Modifier.testTag("remove_block_button"),
                                     onClick = {
                                         val updatedList = blocklist - number
                                         blocklist = updatedList
-                                        sharedPrefs.edit().putStringSet("blocklist", updatedList).apply()
+                                        sharedPrefs.edit().putStringSet(AutoReplyStore.KEY_BLOCKLIST, updatedList).apply()
                                     }
                                 ) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Remove")
+                                    Icon(Icons.Default.Delete, contentDescription = "Remove $number")
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider()
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Recent Activity",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        modifier = Modifier.testTag("refresh_logs_button"),
+                        onClick = { refreshState() }
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh activity")
+                    }
+                    if (activityLogs.isNotEmpty()) {
+                        TextButton(
+                            modifier = Modifier.testTag("clear_logs_button"),
+                            onClick = {
+                                AutoReplyStore.clearLogs(context)
+                                activityLogs = emptyList()
+                            }
+                        ) {
+                            Text("Clear")
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(
+                modifier = Modifier.testTag("reset_cooldowns_button"),
+                onClick = {
+                    AutoReplyStore.clearCooldowns(context)
+                    AutoReplyStore.appendLog(context, "24-hour cooldowns cleared for testing")
+                    activityLogs = AutoReplyStore.readLogs(context)
+                }
+            ) {
+                Text("Reset 24h Cooldowns")
+            }
+
+            if (activityLogs.isEmpty()) {
+                Text(
+                    text = "No call activity recorded yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        activityLogs.forEach { entry ->
+                            Column {
+                                Text(
+                                    text = entry.formattedTime(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = entry.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (entry.isError) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    }
+                                )
                             }
                         }
                     }
@@ -303,4 +523,21 @@ fun AutoSmsApp() {
             }
         }
     }
+}
+
+private fun permissionLabel(permission: String): String {
+    return when (permission) {
+        Manifest.permission.READ_PHONE_STATE -> "Phone"
+        Manifest.permission.READ_CALL_LOG -> "Call Log"
+        Manifest.permission.SEND_SMS -> "SMS"
+        Manifest.permission.POST_NOTIFICATIONS -> "Notifications"
+        else -> permission
+    }
+}
+
+private fun openAppSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.fromParts("package", context.packageName, null)
+    }
+    context.startActivity(intent)
 }
