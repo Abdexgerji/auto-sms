@@ -1,0 +1,6 @@
+{
+  "name": "Auto SMS Reply",
+  "description": "Automatically send an SMS reply for missed calls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
