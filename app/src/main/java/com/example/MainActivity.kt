@@ -11,52 +11,61 @@ import android.provider.Settings
 import android.telephony.SubscriptionInfo
 import android.telephony.SubscriptionManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Sms
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -64,7 +73,24 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.ui.components.RecentCallersBottomSheet
+import com.example.ui.components.SimPickerBottomSheet
+import com.example.ui.screens.ActivityScreen
+import com.example.ui.screens.BlocklistScreen
+import com.example.ui.screens.HomeScreen
 import com.example.ui.theme.MyApplicationTheme
+import kotlinx.coroutines.launch
+
+private enum class AppDestination(
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+) {
+    HOME("Home", Icons.Rounded.Sms, Icons.Outlined.Sms, "nav_home"),
+    BLOCKLIST("Excluded", Icons.Rounded.Block, Icons.Outlined.Block, "nav_blocklist"),
+    ACTIVITY("Activity", Icons.Rounded.History, Icons.Outlined.History, "nav_activity")
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,14 +104,19 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AutoSmsApp() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
     val sharedPrefs = remember {
         context.getSharedPreferences(AutoReplyStore.PREFS_NAME, Context.MODE_PRIVATE)
     }
+
+    var currentDestination by remember { mutableStateOf(AppDestination.HOME) }
+    var showSimPicker by remember { mutableStateOf(false) }
+    var showRecentCallers by remember { mutableStateOf(false) }
 
     var isEnabled by remember {
         mutableStateOf(sharedPrefs.getBoolean(AutoReplyStore.KEY_IS_ENABLED, false))
@@ -103,19 +134,24 @@ fun AutoSmsApp() {
     }
 
     var blocklist by remember {
-        mutableStateOf(sharedPrefs.getStringSet(AutoReplyStore.KEY_BLOCKLIST, emptySet())?.toSet() ?: emptySet())
+        mutableStateOf(
+            sharedPrefs.getStringSet(AutoReplyStore.KEY_BLOCKLIST, emptySet())
+                ?.toSet()
+                .orEmpty()
+        )
     }
-    var newBlockNumber by remember { mutableStateOf("") }
 
     var missingPermissions by remember { mutableStateOf(AutoReplyStore.missingCorePermissions(context)) }
     var hasNotifications by remember { mutableStateOf(AutoReplyStore.hasNotificationPermission(context)) }
     var activityLogs by remember { mutableStateOf(AutoReplyStore.readLogs(context)) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    var activeCooldownCount by remember { mutableIntStateOf(AutoReplyStore.countActiveCooldowns(context)) }
+    var recentCallers by remember { mutableStateOf<List<RecentCaller>>(emptyList()) }
 
     fun refreshState() {
         missingPermissions = AutoReplyStore.missingCorePermissions(context)
         hasNotifications = AutoReplyStore.hasNotificationPermission(context)
         activityLogs = AutoReplyStore.readLogs(context)
+        activeCooldownCount = AutoReplyStore.countActiveCooldowns(context)
 
         if (ContextCompat.checkSelfPermission(
                 context,
@@ -137,6 +173,10 @@ fun AutoSmsApp() {
         } else {
             activeSubscriptions = emptyList()
         }
+
+        if (isEnabled && AutoReplyStore.hasCorePermissions(context)) {
+            CallLogJobService.schedule(context)
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -157,371 +197,292 @@ fun AutoSmsApp() {
         if (coreGranted) {
             isEnabled = true
             sharedPrefs.edit().putBoolean(AutoReplyStore.KEY_IS_ENABLED, true).apply()
-            statusBanner = if (!AutoReplyStore.hasNotificationPermission(context)) {
-                "Auto-reply is active, but notifications are disabled."
-            } else {
-                null
+            AutoReplyDispatcher.initializeCallLogCursor(context)
+            CallLogJobService.schedule(context)
+            scope.launch {
+                snackbarHostState.showSnackbar("Auto-reply is now active")
             }
         } else {
             isEnabled = false
             sharedPrefs.edit().putBoolean(AutoReplyStore.KEY_IS_ENABLED, false).apply()
-            val names = AutoReplyStore.missingCorePermissions(context).joinToString(", ") {
+            CallLogJobService.cancel(context)
+            val missing = AutoReplyStore.missingCorePermissions(context).joinToString(", ") {
                 permissionLabel(it)
             }
-            statusBanner = "Missing required permission(s): $names"
+            scope.launch {
+                snackbarHostState.showSnackbar("Missing permission(s): $missing")
+            }
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Auto SMS Reply") },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                )
+    fun handleToggleEnabled(checked: Boolean) {
+        if (checked) {
+            val permissionsToRequest = AutoReplyStore.corePermissions.toMutableList()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            permissionLauncher.launch(permissionsToRequest.toTypedArray())
+        } else {
+            isEnabled = false
+            sharedPrefs.edit().putBoolean(AutoReplyStore.KEY_IS_ENABLED, false).apply()
+            CallLogJobService.cancel(context)
+            scope.launch {
+                snackbarHostState.showSnackbar("Auto-reply paused")
+            }
+        }
+    }
+
+    fun handleAddBlockNumber(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
+        if (blocklist.contains(trimmed)) {
+            scope.launch { snackbarHostState.showSnackbar("$trimmed is already excluded") }
+            return
+        }
+        val updated = blocklist + trimmed
+        blocklist = updated
+        sharedPrefs.edit().putStringSet(AutoReplyStore.KEY_BLOCKLIST, updated).apply()
+        scope.launch { snackbarHostState.showSnackbar("Excluded $trimmed") }
+    }
+
+    fun handleRemoveBlockNumber(number: String) {
+        val updated = blocklist - number
+        blocklist = updated
+        sharedPrefs.edit().putStringSet(AutoReplyStore.KEY_BLOCKLIST, updated).apply()
+        scope.launch {
+            val result = snackbarHostState.showSnackbar(
+                message = "Removed $number",
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Short
             )
-        },
-        modifier = Modifier.fillMaxSize()
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .padding(innerPadding)
-                .padding(16.dp)
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(20.dp)
-        ) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (isEnabled && missingPermissions.isEmpty()) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    }
-                )
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Auto-Reply Status",
-                            style = MaterialTheme.typography.titleMedium
+            if (result == SnackbarResult.ActionPerformed) {
+                val restored = blocklist + number
+                blocklist = restored
+                sharedPrefs.edit().putStringSet(AutoReplyStore.KEY_BLOCKLIST, restored).apply()
+            }
+        }
+    }
+
+    fun handleResetCooldowns() {
+        AutoReplyStore.clearCooldowns(context)
+        AutoReplyStore.appendLog(context, "24-hour cooldowns cleared for testing")
+        activityLogs = AutoReplyStore.readLogs(context)
+        activeCooldownCount = AutoReplyStore.countActiveCooldowns(context)
+        scope.launch {
+            snackbarHostState.showSnackbar("24-hour cooldowns reset")
+        }
+    }
+
+    fun handleClearLogs() {
+        AutoReplyStore.clearLogs(context)
+        activityLogs = emptyList()
+        scope.launch {
+            snackbarHostState.showSnackbar("Activity log cleared")
+        }
+    }
+
+    // Back button returns to Home from secondary tabs
+    BackHandler(enabled = currentDestination != AppDestination.HOME) {
+        currentDestination = AppDestination.HOME
+    }
+
+    val missingNames = remember(missingPermissions) {
+        missingPermissions.map { permissionLabel(it) }
+    }
+    val sortedBlocklist = remember(blocklist) {
+        blocklist.toList().sorted()
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useRail = maxWidth >= 600.dp
+
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            bottomBar = {
+                if (!useRail) {
+                    Column {
+                        HorizontalDivider(
+                            thickness = 1.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
                         )
-                        Text(
-                            text = when {
-                                isEnabled && missingPermissions.isEmpty() -> "Active: Listening for missed calls"
-                                isEnabled && missingPermissions.isNotEmpty() -> "Action needed: Required permissions missing"
-                                else -> "Inactive: Auto-reply is disabled"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = isEnabled,
-                        modifier = Modifier.testTag("auto_reply_switch"),
-                        onCheckedChange = { checked ->
-                            if (checked) {
-                                val permissionsToRequest = AutoReplyStore.corePermissions.toMutableList()
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                    permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
-                                }
-                                permissionLauncher.launch(permissionsToRequest.toTypedArray())
-                            } else {
-                                isEnabled = false
-                                sharedPrefs.edit().putBoolean(AutoReplyStore.KEY_IS_ENABLED, false).apply()
-                                statusBanner = null
-                            }
-                        }
-                    )
-                }
-            }
-
-            if (missingPermissions.isNotEmpty() || statusBanner != null) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val message = statusBanner ?: run {
-                            val names = missingPermissions.joinToString(", ") { permissionLabel(it) }
-                            "Missing required permission(s): $names"
-                        }
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                        if (missingPermissions.isNotEmpty()) {
-                            Text(
-                                text = "Tip: If you installed this APK manually on Android 13+, open App Info → menu (⋮) → Allow restricted settings, then grant SMS and Call Log permissions.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer
-                            )
-                            Button(
-                                onClick = { openAppSettings(context) },
-                                modifier = Modifier.testTag("open_settings_button")
-                            ) {
-                                Text("Open App Settings")
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (isEnabled && !hasNotifications && missingPermissions.isEmpty()) {
-                Text(
-                    text = "Notifications are off — SMS replies will still send, but delivery alerts won't appear.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            if (isEnabled && activeSubscriptions.isNotEmpty()) {
-                var expanded by remember { mutableStateOf(false) }
-
-                ExposedDropdownMenuBox(
-                    expanded = expanded,
-                    onExpandedChange = { expanded = !expanded }
-                ) {
-                    val selectedSubName = if (selectedSubscriptionId == -1) {
-                        "Default SIM"
-                    } else {
-                        activeSubscriptions.find { it.subscriptionId == selectedSubscriptionId }?.let { subInfo ->
-                            val displayName = subInfo.displayName?.toString() ?: "SIM"
-                            val carrierName = subInfo.carrierName?.toString() ?: "Unknown"
-                            "$displayName ($carrierName)"
-                        } ?: "Default SIM"
-                    }
-
-                    OutlinedTextField(
-                        value = selectedSubName,
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("Send SMS From") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .menuAnchor()
-                            .testTag("sim_selector_field")
-                    )
-
-                    ExposedDropdownMenu(
-                        expanded = expanded,
-                        onDismissRequest = { expanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Default SIM") },
-                            onClick = {
-                                selectedSubscriptionId = -1
-                                sharedPrefs.edit().putInt(AutoReplyStore.KEY_SIM_SUB_ID, -1).apply()
-                                expanded = false
-                            }
-                        )
-                        activeSubscriptions.forEach { subInfo ->
-                            DropdownMenuItem(
-                                text = {
-                                    val displayName = subInfo.displayName?.toString() ?: "SIM"
-                                    val carrierName = subInfo.carrierName?.toString() ?: "Unknown"
-                                    Text("$displayName ($carrierName)")
-                                },
-                                onClick = {
-                                    selectedSubscriptionId = subInfo.subscriptionId
-                                    sharedPrefs.edit().putInt(AutoReplyStore.KEY_SIM_SUB_ID, subInfo.subscriptionId).apply()
-                                    expanded = false
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-
-            OutlinedTextField(
-                value = smsMessage,
-                onValueChange = {
-                    smsMessage = it
-                    sharedPrefs.edit().putString(AutoReplyStore.KEY_SMS_MESSAGE, it).apply()
-                },
-                label = { Text("Reply Message") },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("reply_message_input"),
-                minLines = 3,
-                maxLines = 5,
-                textStyle = MaterialTheme.typography.bodyLarge
-            )
-
-            Text(
-                text = "When active, this app replies once per 24 hours to each missed or declined call. Standard SMS rates apply.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            HorizontalDivider()
-
-            Text(
-                text = "Excluded Numbers (Blocklist)",
-                style = MaterialTheme.typography.titleMedium
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = newBlockNumber,
-                    onValueChange = { newBlockNumber = it },
-                    label = { Text("Phone Number") },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("blocklist_number_input"),
-                    singleLine = true
-                )
-                Button(
-                    modifier = Modifier.testTag("add_block_button"),
-                    onClick = {
-                        if (newBlockNumber.isNotBlank()) {
-                            val updatedList = blocklist + newBlockNumber.trim()
-                            blocklist = updatedList
-                            sharedPrefs.edit().putStringSet(AutoReplyStore.KEY_BLOCKLIST, updatedList).apply()
-                            newBlockNumber = ""
-                        }
-                    }
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = "Add number")
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Add")
-                }
-            }
-
-            if (blocklist.isNotEmpty()) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-                ) {
-                    Column(modifier = Modifier.padding(8.dp)) {
-                        blocklist.forEach { number ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp, horizontal = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = number,
-                                    style = MaterialTheme.typography.bodyLarge
-                                )
-                                IconButton(
-                                    modifier = Modifier.testTag("remove_block_button"),
-                                    onClick = {
-                                        val updatedList = blocklist - number
-                                        blocklist = updatedList
-                                        sharedPrefs.edit().putStringSet(AutoReplyStore.KEY_BLOCKLIST, updatedList).apply()
-                                    }
-                                ) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Remove $number")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            HorizontalDivider()
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Recent Activity",
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        modifier = Modifier.testTag("refresh_logs_button"),
-                        onClick = { refreshState() }
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh activity")
-                    }
-                    if (activityLogs.isNotEmpty()) {
-                        TextButton(
-                            modifier = Modifier.testTag("clear_logs_button"),
-                            onClick = {
-                                AutoReplyStore.clearLogs(context)
-                                activityLogs = emptyList()
-                            }
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 0.dp
                         ) {
-                            Text("Clear")
+                            AppDestination.entries.forEach { destination ->
+                                val selected = currentDestination == destination
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = {
+                                        currentDestination = destination
+                                        if (destination == AppDestination.ACTIVITY) {
+                                            refreshState()
+                                        }
+                                    },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) destination.selectedIcon else destination.unselectedIcon,
+                                            contentDescription = destination.label
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = destination.label,
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                                        indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    modifier = Modifier.testTag(destination.testTag)
+                                )
+                            }
                         }
                     }
                 }
             }
-
-            OutlinedButton(
-                modifier = Modifier.testTag("reset_cooldowns_button"),
-                onClick = {
-                    AutoReplyStore.clearCooldowns(context)
-                    AutoReplyStore.appendLog(context, "24-hour cooldowns cleared for testing")
-                    activityLogs = AutoReplyStore.readLogs(context)
-                }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (useRail) Modifier.padding(innerPadding)
+                        else Modifier
+                    )
             ) {
-                Text("Reset 24h Cooldowns")
-            }
-
-            if (activityLogs.isEmpty()) {
-                Text(
-                    text = "No call activity recorded yet.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                if (useRail) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxHeight()
                     ) {
-                        activityLogs.forEach { entry ->
-                            Column {
-                                Text(
-                                    text = entry.formattedTime(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = entry.message,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (entry.isError) {
-                                        MaterialTheme.colorScheme.error
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
+                        AppDestination.entries.forEach { destination ->
+                            val selected = currentDestination == destination
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = {
+                                    currentDestination = destination
+                                    if (destination == AppDestination.ACTIVITY) {
+                                        refreshState()
                                     }
-                                )
-                            }
+                                },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) destination.selectedIcon else destination.unselectedIcon,
+                                        contentDescription = destination.label
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = destination.label,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                },
+                                colors = NavigationRailItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                modifier = Modifier.testTag(destination.testTag)
+                            )
+                        }
+                    }
+                    VerticalDivider(
+                        thickness = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+                    )
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    val contentPadding = if (useRail) PaddingValues(0.dp) else innerPadding
+
+                    AnimatedContent(
+                        targetState = currentDestination,
+                        transitionSpec = {
+                            val forward = targetState.ordinal >= initialState.ordinal
+                            val enterOffset = if (forward) 36 else -36
+                            val exitOffset = if (forward) -36 else 36
+                            (fadeIn(tween(200)) + slideInHorizontally(tween(220)) { enterOffset }) togetherWith
+                                (fadeOut(tween(150)) + slideOutHorizontally(tween(200)) { exitOffset })
+                        },
+                        label = "destination_transition"
+                    ) { destination ->
+                        when (destination) {
+                            AppDestination.HOME -> HomeScreen(
+                                isEnabled = isEnabled,
+                                missingPermissionNames = missingNames,
+                                hasNotifications = hasNotifications,
+                                smsMessage = smsMessage,
+                                selectedSubscriptionId = selectedSubscriptionId,
+                                activeSubscriptions = activeSubscriptions,
+                                activeCooldownCount = activeCooldownCount,
+                                onToggleEnabled = ::handleToggleEnabled,
+                                onMessageChanged = {
+                                    smsMessage = it
+                                    sharedPrefs.edit().putString(AutoReplyStore.KEY_SMS_MESSAGE, it).apply()
+                                },
+                                onOpenSimPicker = { showSimPicker = true },
+                                onOpenSettings = { openAppSettings(context) },
+                                onResetCooldowns = ::handleResetCooldowns,
+                                contentPadding = contentPadding
+                            )
+
+                            AppDestination.BLOCKLIST -> BlocklistScreen(
+                                blocklist = sortedBlocklist,
+                                onAddNumber = ::handleAddBlockNumber,
+                                onRemoveNumber = ::handleRemoveBlockNumber,
+                                onOpenRecentCallers = {
+                                    recentCallers = AutoReplyStore.readRecentCallers(context)
+                                    showRecentCallers = true
+                                },
+                                contentPadding = contentPadding
+                            )
+
+                            AppDestination.ACTIVITY -> ActivityScreen(
+                                activityLogs = activityLogs,
+                                activeCooldownCount = activeCooldownCount,
+                                onRefresh = { refreshState() },
+                                onClearLogs = ::handleClearLogs,
+                                onResetCooldowns = ::handleResetCooldowns,
+                                contentPadding = contentPadding
+                            )
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showSimPicker) {
+        SimPickerBottomSheet(
+            activeSubscriptions = activeSubscriptions,
+            selectedSubscriptionId = selectedSubscriptionId,
+            onSelect = { subId ->
+                selectedSubscriptionId = subId
+                sharedPrefs.edit().putInt(AutoReplyStore.KEY_SIM_SUB_ID, subId).apply()
+                showSimPicker = false
+            },
+            onDismiss = { showSimPicker = false }
+        )
+    }
+
+    if (showRecentCallers) {
+        RecentCallersBottomSheet(
+            recentCallers = recentCallers,
+            blockedNumbers = blocklist,
+            onPick = { number ->
+                handleAddBlockNumber(number)
+                showRecentCallers = false
+            },
+            onDismiss = { showRecentCallers = false }
+        )
     }
 }
 

@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.CallLog
 import android.telephony.PhoneNumberUtils
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
@@ -13,13 +14,52 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+enum class ActivityKind {
+    SENT,
+    FAILED,
+    SKIPPED,
+    SENDING,
+    INFO
+}
+
+data class RecentCaller(
+    val number: String,
+    val cachedName: String?,
+    val timestampMs: Long
+) {
+    fun formattedTime(): String {
+        val formatter = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault())
+        return formatter.format(Date(timestampMs))
+    }
+}
+
+data class SmsSegmentInfo(
+    val charCount: Int,
+    val segmentCount: Int,
+    val perSegmentLimit: Int
+)
+
 data class ActivityLogEntry(
     val timestampMs: Long,
     val message: String,
     val isError: Boolean
 ) {
+    val kind: ActivityKind
+        get() = when {
+            isError || message.startsWith("SMS failed") || message.startsWith("Failed") -> ActivityKind.FAILED
+            message.startsWith("SMS sent") -> ActivityKind.SENT
+            message.startsWith("Skipped") -> ActivityKind.SKIPPED
+            message.contains("Sending SMS") || message.startsWith("Recovered") -> ActivityKind.SENDING
+            else -> ActivityKind.INFO
+        }
+
     fun formattedTime(): String {
         val formatter = SimpleDateFormat("MMM d, HH:mm:ss", Locale.getDefault())
+        return formatter.format(Date(timestampMs))
+    }
+
+    fun shortTime(): String {
+        val formatter = SimpleDateFormat("HH:mm", Locale.getDefault())
         return formatter.format(Date(timestampMs))
     }
 }
@@ -34,10 +74,12 @@ object AutoReplyStore {
     const val KEY_SIM_SUB_ID = "sim_subscription_id"
     const val KEY_BLOCKLIST = "blocklist"
     const val KEY_ACTIVITY_LOG = "activity_log"
+    const val KEY_LAST_CALL_LOG_ID = "last_call_log_id"
+    const val KEY_ENABLED_SINCE_MS = "enabled_since_ms"
 
     const val DEFAULT_MESSAGE = "I missed your call. I'll call you back later."
     const val ONE_DAY_MS = 24 * 60 * 60 * 1000L
-    const val DEDUP_WINDOW_MS = 20 * 1000L
+    const val DEDUP_WINDOW_MS = 45 * 1000L
     private const val MAX_LOG_ENTRIES = 25
 
     val corePermissions = arrayOf(
@@ -152,5 +194,78 @@ object AutoReplyStore {
     fun clearLogs(context: Context) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().remove(KEY_ACTIVITY_LOG).commit()
+    }
+
+    fun countActiveCooldowns(context: Context): Int {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val cutoff = System.currentTimeMillis() - ONE_DAY_MS
+        return prefs.all.entries.count { (key, value) ->
+            key.startsWith("last_sent_") && (value as? Long ?: 0L) > cutoff
+        }
+    }
+
+    fun calculateSmsSegments(message: String): SmsSegmentInfo {
+        val isUnicode = message.any { it.code > 127 }
+        val singleLimit = if (isUnicode) 70 else 160
+        val multiLimit = if (isUnicode) 67 else 153
+        val len = message.length
+        val segments = when {
+            len == 0 -> 1
+            len <= singleLimit -> 1
+            else -> ((len + multiLimit - 1) / multiLimit)
+        }
+        val currentLimit = if (segments == 1) singleLimit else multiLimit * segments
+        return SmsSegmentInfo(
+            charCount = len,
+            segmentCount = segments,
+            perSegmentLimit = currentLimit
+        )
+    }
+
+    fun readRecentCallers(context: Context, limit: Int = 20): List<RecentCaller> {
+        if (ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_CALL_LOG
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return emptyList()
+        }
+
+        val seen = LinkedHashSet<String>()
+        val results = mutableListOf<RecentCaller>()
+        val projection = arrayOf(
+            CallLog.Calls.NUMBER,
+            CallLog.Calls.CACHED_NAME,
+            CallLog.Calls.DATE
+        )
+
+        try {
+            context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${CallLog.Calls.DATE} DESC"
+            )?.use { cursor ->
+                val numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER)
+                val nameIdx = cursor.getColumnIndex(CallLog.Calls.CACHED_NAME)
+                val dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE)
+
+                while (cursor.moveToNext() && results.size < limit) {
+                    val rawNumber = if (numIdx >= 0) cursor.getString(numIdx)?.trim() else null
+                    if (rawNumber.isNullOrBlank()) continue
+                    val key = normalizeDigits(rawNumber).ifEmpty { rawNumber }
+                    if (seen.add(key)) {
+                        val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } else null
+                        val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                        results.add(RecentCaller(rawNumber, name, date))
+                    }
+                }
+            }
+        } catch (_: SecurityException) {
+            return emptyList()
+        }
+
+        return results
     }
 }
